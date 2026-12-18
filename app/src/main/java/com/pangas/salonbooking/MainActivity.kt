@@ -250,7 +250,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
     val scope=rememberCoroutineScope()
     val prefs=remember{ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE)}
     var unlocked by remember{mutableStateOf(false)}
-    var tab by remember{mutableIntStateOf(0)}; var showAdd by remember{mutableStateOf(false)}
+    var tab by remember{mutableIntStateOf(0)}; var showAdd by remember{mutableStateOf(false)}; var editBooking by remember{mutableStateOf<BookingEntity?>(null)}
     val today=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault()).format(Date())
 
     LaunchedEffect(Unit){ if(dao.serviceCount()==0){
@@ -307,6 +307,8 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
             }}}
         if(showAdd && services.isNotEmpty() && staff.isNotEmpty())
             AddBooking(services,staff,today,{showAdd=false}){val clash=clashBooking(bookings,services,it.staffName,it.date,it.time,it.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${it.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.insertBooking(it)};scheduleReminder(ctx,it);showAdd=false}}
+        if(editBooking!=null && services.isNotEmpty() && staff.isNotEmpty())
+            AddBooking(services,staff,today,{editBooking=null},existing=editBooking){nb->val clash=clashBooking(bookings.filter{it.id!=nb.id},services,nb.staffName,nb.date,nb.time,nb.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${nb.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.updateBooking(nb)};scheduleReminder(ctx,nb);editBooking=null}}
     }
 }
 
@@ -370,7 +372,8 @@ Thank you! Powered by PANGAS"""
                 if(mac.isNullOrBlank()) showPrinters=true
                 else printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
             }){Text("🖨 Print")}
-            IconButton(onClick={scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
+            TextButton(onClick={editBooking=b}){Text("✏️ Edit")}
+                    IconButton(onClick={scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
         }
     }}
 
@@ -503,11 +506,11 @@ Thank you! Powered by PANGAS"""
     }
 }
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun AddBooking(services:List<ServiceEntity>,staff:List<StaffEntity>,today:String,onDismiss:()->Unit,onSave:(BookingEntity)->Unit){
-    var client by remember{mutableStateOf("")};var phone by remember{mutableStateOf("")};var time by remember{mutableStateOf("10:00")};var date by remember{mutableStateOf(today)}
-    var service by remember{mutableStateOf(services.first())};var worker by remember{mutableStateOf(staff.first())}
-    AlertDialog(onDismissRequest=onDismiss,confirmButton={Button(onClick={if(client.isNotBlank())onSave(BookingEntity(client=client,phone=phone,serviceName=service.name,price=service.price,staffName=worker.name,commission=worker.commission,date=date,time=time))},colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save",color=Color.Black)}},
-    dismissButton={TextButton(onClick=onDismiss){Text("Cancel")}},title={Text("New Booking")},
+@Composable fun AddBooking(services:List<ServiceEntity>,staff:List<StaffEntity>,today:String,onDismiss:()->Unit,existing:BookingEntity?=null,onSave:(BookingEntity)->Unit){
+    var client by remember{mutableStateOf(existing?.client?:"")};var phone by remember{mutableStateOf(existing?.phone?:"")};var time by remember{mutableStateOf(existing?.time?:"10:00")};var date by remember{mutableStateOf(existing?.date?:today)}
+    var service by remember{mutableStateOf(services.firstOrNull{it.name==existing?.serviceName}?:services.first())};var worker by remember{mutableStateOf(staff.firstOrNull{it.name==existing?.staffName}?:staff.first())}
+    AlertDialog(onDismissRequest=onDismiss,confirmButton={Button(onClick={if(client.isNotBlank())onSave(BookingEntity(id=existing?.id?:0,client=client,phone=phone,serviceName=service.name,price=service.price,staffName=worker.name,commission=worker.commission,date=date,time=time,paid=existing?.paid?:false,done=existing?.done?:false))},colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save",color=Color.Black)}},
+    dismissButton={TextButton(onClick=onDismiss){Text("Cancel")}},title={Text(if(existing==null)"New Booking" else "Edit Booking")},
     text={Column(verticalArrangement=Arrangement.spacedBy(10.dp),modifier=Modifier.verticalScroll(rememberScrollState())){
         OutlinedTextField(client,{client=it},label={Text("Client name")});OutlinedTextField(phone,{phone=it},label={Text("Phone 082...")})
         OutlinedTextField(date,{date=it},label={Text("Date yyyy-MM-dd")});OutlinedTextField(time,{time=it},label={Text("Time HH:mm")})
