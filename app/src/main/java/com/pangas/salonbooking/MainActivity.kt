@@ -1,0 +1,391 @@
+package com.pangas.salonbooking
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.room.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import java.text.SimpleDateFormat
+import java.util.*
+import org.json.JSONArray
+import org.json.JSONObject
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.work.*
+import java.util.concurrent.TimeUnit
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.widget.Toast
+
+val Gold = Color(0xFFFFC107); val Dark = Color(0xFF0F0F14); val CardDark = Color(0xFF1C1C24)
+
+// ---------- ROOM ----------
+@Entity(tableName="services") data class ServiceEntity(@PrimaryKey(autoGenerate=true) val id:Int=0, val name:String, val price:Int, val minutes:Int)
+@Entity(tableName="staff") data class StaffEntity(@PrimaryKey(autoGenerate=true) val id:Int=0, val name:String, val commission:Int)
+@Entity(tableName="bookings") data class BookingEntity(
+    @PrimaryKey(autoGenerate=true) val id:Int=0, val client:String, val phone:String,
+    val serviceName:String, val price:Int, val staffName:String, val commission:Int,
+    val date:String, val time:String, val paid:Boolean=false, val done:Boolean=false
+)
+@Dao interface SalonDao {
+    @Query("SELECT * FROM services ORDER BY id") fun services(): Flow<List<ServiceEntity>>
+    @Query("SELECT * FROM staff ORDER BY id") fun staff(): Flow<List<StaffEntity>>
+    @Query("SELECT * FROM bookings ORDER BY date,time") fun bookings(): Flow<List<BookingEntity>>
+    @Insert suspend fun insertService(s:ServiceEntity); @Insert suspend fun insertStaff(s:StaffEntity); @Insert suspend fun insertBooking(b:BookingEntity)
+    @Update suspend fun updateBooking(b:BookingEntity); @Delete suspend fun deleteBooking(b:BookingEntity)
+    @Query("SELECT COUNT(*) FROM services") suspend fun serviceCount():Int
+}
+@Database(entities=[ServiceEntity::class,StaffEntity::class,BookingEntity::class], version=1, exportSchema=false)
+abstract class SalonDb : RoomDatabase(){ abstract fun dao():SalonDao
+    companion object{ @Volatile var INSTANCE:SalonDb?=null
+        fun get(ctx:Context)=INSTANCE?:synchronized(this){ Room.databaseBuilder(ctx.applicationContext,SalonDb::class.java,"pangas_salon.db").build().also{INSTANCE=it} }
+    }
+}
+
+
+fun licenseKeyFor(salon:String):String{
+    val input=(salon.trim().lowercase()+"|PANGAS_SECRET_2026")
+    var h=5381L; for(c in input){ h=((h*33)+c.code) and 0xFFFFFFFFL }
+    val hex=h.toString(16).uppercase().padStart(8,'0')
+    return "PANGAS-"+hex.substring(0,4)+"-"+hex.substring(4,8)
+}
+fun isLicensed(prefs:android.content.SharedPreferences):Boolean{
+    val salon=prefs.getString("salon","")?:""; val key=prefs.getString("license","")?:""
+    return salon.isNotBlank() && key.equals(licenseKeyFor(salon),true)
+}
+fun trialDaysLeft(prefs:android.content.SharedPreferences):Int{
+    var start=prefs.getLong("install_time",0L)
+    if(start==0L){start=System.currentTimeMillis();prefs.edit().putLong("install_time",start).apply()}
+    val used=((System.currentTimeMillis()-start)/(1000L*60*60*24)).toInt()
+    return (14-used).coerceAtLeast(0)
+}
+
+
+class ReminderWorker(ctx:Context,params:WorkerParameters):CoroutineWorker(ctx,params){
+    override suspend fun doWork():Result{
+        val title=inputData.getString("title")?:"Salon Booking"; val text=inputData.getString("text")?:""
+        val nm=applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if(Build.VERSION.SDK_INT>=26) nm.createNotificationChannel(NotificationChannel("bookings","Bookings",NotificationManager.IMPORTANCE_HIGH))
+        val notif=NotificationCompat.Builder(applicationContext,"bookings")
+            .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title).setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).build()
+        try{ NotificationManagerCompat.from(applicationContext).notify((System.currentTimeMillis()%100000).toInt(),notif) }catch(e:SecurityException){}
+        return Result.success()
+    }
+}
+fun scheduleReminder(ctx:Context,b:BookingEntity){
+    try{
+        val fmt=SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.getDefault())
+        val whenMs=fmt.parse("${b.date} ${b.time}")?.time?:return
+        val delayMin=((whenMs-30*60*1000)-System.currentTimeMillis())/60000
+        if(delayMin<=0) return
+        val req=OneTimeWorkRequestBuilder<ReminderWorker>()
+            .setInitialDelay(delayMin,TimeUnit.MINUTES)
+            .setInputData(workDataOf("title" to "Booking in 30 min: ${b.client}","text" to "${b.serviceName} with ${b.staffName} at ${b.time} • R${b.price} • ${b.phone}"))
+            .build()
+        WorkManager.getInstance(ctx).enqueue(req)
+    }catch(e:Exception){}
+}
+fun shareText(ctx:Context,subject:String,text:String){
+    val i=Intent(Intent.ACTION_SEND).apply{type="text/plain";putExtra(Intent.EXTRA_SUBJECT,subject);putExtra(Intent.EXTRA_TEXT,text)}
+    ctx.startActivity(Intent.createChooser(i,subject))
+}
+
+
+fun receiptText(ctx:Context,b:BookingEntity):String{
+    val salon=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon","My Salon")
+    return "$salon\n------------------------\nRECEIPT\nClient: ${b.client}\nService: ${b.serviceName}\nStaff: ${b.staffName}\nDate: ${b.date} ${b.time}\n------------------------\nTOTAL: R${b.price}\nStatus: ${if(b.paid)"PAID" else "UNPAID"}\n------------------------\nThank you!\nPowered by PANGAS\n\n\n"
+}
+fun printBluetooth(ctx:Context,mac:String,text:String,onResult:(String)->Unit){
+    Thread{
+        try{
+            val adapter=(ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?: throw Exception("No Bluetooth")
+            if(!adapter.isEnabled) throw Exception("Turn Bluetooth ON")
+            val device=adapter.getRemoteDevice(mac)
+            val socket=device.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"))
+            adapter.cancelDiscovery(); socket.connect()
+            val out=socket.outputStream
+            out.write(byteArrayOf(0x1B,0x40)) // init
+            out.write(byteArrayOf(0x1B,0x61,0x01)) // center
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.write(byteArrayOf(0x1D,0x56,0x00)) // cut if supported
+            out.flush(); Thread.sleep(500); socket.close()
+            (ctx as? ComponentActivity)?.runOnUiThread{onResult("Printed ✓")}
+        }catch(e:Exception){
+            (ctx as? ComponentActivity)?.runOnUiThread{onResult("Print failed: ${e.message}")}
+        }
+    }.start()
+}
+fun pairedPrinters(ctx:Context):List<Pair<String,String>>{
+    return try{
+        val adapter=(ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        adapter?.bondedDevices?.map{ (it.name?:"Printer") to it.address } ?: emptyList()
+    }catch(e:SecurityException){ emptyList() }
+}
+
+class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.onCreate(s)
+        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
+            ActivityCompat.requestPermissions(this,arrayOf(android.Manifest.permission.POST_NOTIFICATIONS,android.Manifest.permission.BLUETOOTH_CONNECT),1)
+        setContent{ SalonApp() } } }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun SalonApp(){
+    val ctx=LocalContext.current; val dao=remember{SalonDb.get(ctx).dao()}
+    val scope=rememberCoroutineScope()
+    val prefs=remember{ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE)}
+    var unlocked by remember{mutableStateOf(false)}
+    var tab by remember{mutableIntStateOf(0)}; var showAdd by remember{mutableStateOf(false)}
+    val today=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault()).format(Date())
+
+    LaunchedEffect(Unit){ if(dao.serviceCount()==0){
+        listOf(ServiceEntity(name="Haircut",price=80,minutes=30),ServiceEntity(name="Fade + Beard",price=120,minutes=45),ServiceEntity(name="Braids",price=350,minutes=180),ServiceEntity(name="Wig Install",price=250,minutes=60),ServiceEntity(name="Nails - Gel",price=180,minutes=60),ServiceEntity(name="Relaxer",price=200,minutes=90)).forEach{dao.insertService(it)}
+        listOf(StaffEntity(name="Thabo",commission=40),StaffEntity(name="Naledi",commission=45),StaffEntity(name="Sipho",commission=40)).forEach{dao.insertStaff(it)}
+    }}
+    val services by dao.services().collectAsStateWithLifecycle(emptyList())
+    val staff by dao.staff().collectAsStateWithLifecycle(emptyList())
+    val bookings by dao.bookings().collectAsStateWithLifecycle(emptyList())
+
+    MaterialTheme(colorScheme=darkColorScheme(primary=Gold,background=Dark,surface=CardDark)){
+        if(!unlocked){ PinScreen(prefs){unlocked=true}; return@MaterialTheme }
+        if(!isLicensed(prefs) && trialDaysLeft(prefs)<=0){ LicenseScreen(prefs); return@MaterialTheme }
+        Scaffold(containerColor=Dark,
+            topBar={TopAppBar(title={Column{Text("PANGAS",color=Gold,fontWeight=FontWeight.Black,fontSize=22.sp);Text("Salon Booking v5 • "+if(isLicensed(prefs))"Licensed ✓" else "Trial ${trialDaysLeft(prefs)}d left",color=Color.Gray,fontSize=12.sp)}},
+                actions={IconButton(onClick={unlocked=false}){Icon(Icons.Default.Lock,null,tint=Gold)}},
+                colors=TopAppBarDefaults.topAppBarColors(containerColor=Dark))},
+            floatingActionButton={if(tab<=1) FloatingActionButton(onClick={showAdd=true},containerColor=Gold){Icon(Icons.Default.Add,null,tint=Color.Black)}},
+            bottomBar={NavigationBar(containerColor=CardDark){
+                listOf("Today" to Icons.Default.Home,"Bookings" to Icons.Default.DateRange,"Services" to Icons.Default.ContentCut,"Staff" to Icons.Default.Person,"Money" to Icons.Default.AttachMoney).forEachIndexed{i,(l,icon)->
+                    NavigationBarItem(selected=tab==i,onClick={tab=i},icon={Icon(icon,null)},label={Text(l,fontSize=10.sp)})}
+            }}
+        ){pad-> Box(Modifier.padding(pad).fillMaxSize()){
+            when(tab){
+                0->Dashboard(bookings.filter{it.date==today},dao,scope)
+                1->BookingList(bookings,dao,scope)
+                2->ServiceList(services){scope.launch{dao.insertService(it)}}
+                3->StaffList(staff,bookings){scope.launch{dao.insertStaff(it)}}
+                4->Money(bookings,prefs,dao,scope,services,staff)
+            }}}
+        if(showAdd && services.isNotEmpty() && staff.isNotEmpty())
+            AddBooking(services,staff,today,{showAdd=false}){scope.launch{dao.insertBooking(it)};scheduleReminder(ctx,it);showAdd=false}
+    }
+}
+
+@Composable fun PinScreen(prefs:android.content.SharedPreferences,onUnlock:()->Unit){
+    val saved=prefs.getString("pin",null); var pin by remember{mutableStateOf("")}; var err by remember{mutableStateOf("")}
+    Column(Modifier.fillMaxSize().background(Dark).padding(24.dp),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally){
+        Text("✂️",fontSize=54.sp); Text("PANGAS",color=Gold,fontWeight=FontWeight.Black,fontSize=32.sp); Text("Salon Booking",color=Color.White)
+        Spacer(Modifier.height(24.dp))
+        Text(if(saved==null)"Create 4-digit PIN" else "Enter PIN",color=Color.Gray)
+        OutlinedTextField(pin,{if(it.length<=4)pin=it},visualTransformation=PasswordVisualTransformation(),label={Text("PIN")},modifier=Modifier.fillMaxWidth())
+        if(err.isNotEmpty()) Text(err,color=Color.Red)
+        Spacer(Modifier.height(16.dp))
+        Button(onClick={ if(pin.length<4)err="PIN must be 4 digits" else if(saved==null){prefs.edit().putString("pin",pin).apply();onUnlock()} else if(pin==saved)onUnlock() else err="Wrong PIN" },
+            Modifier.fillMaxWidth().height(54.dp),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text(if(saved==null)"Set PIN & Open" else "Unlock",color=Color.Black,fontWeight=FontWeight.Bold)}
+        Text("Forgot PIN? Clear app data in Settings to reset.",color=Color.DarkGray,fontSize=12.sp,modifier=Modifier.padding(top=16.dp))
+    }
+}
+
+@Composable fun Stat(t:String,v:String,m:Modifier=Modifier){Card(m,colors=CardDefaults.cardColors(containerColor=CardDark),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(16.dp)){Text(t,color=Color.Gray,fontSize=12.sp);Text(v,color=Gold,fontWeight=FontWeight.Bold,fontSize=20.sp)}}}
+
+@Composable fun Dashboard(today:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope){
+    LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item{Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){Stat("Today","${today.size}",Modifier.weight(1f));Stat("Expected","R${today.sumOf{it.price}}",Modifier.weight(1f));Stat("Paid","R${today.filter{it.paid}.sumOf{it.price}}",Modifier.weight(1f))}}
+        item{Text("Today's Appointments",fontWeight=FontWeight.Bold,fontSize=18.sp,color=Color.White)}
+        items(today,key={it.id}){BookingCard(it,dao,scope)}
+        if(today.isEmpty())item{Text("No bookings today. Tap + to add.",color=Color.Gray)}
+    }
+}
+@Composable fun BookingCard(b:BookingEntity,dao:SalonDao,scope:CoroutineScope){
+    val ctx=LocalContext.current
+    var showPrinters by remember{mutableStateOf(false)}
+    Card(colors=CardDefaults.cardColors(containerColor=CardDark),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(16.dp)){
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+            Column{Text(b.client,fontWeight=FontWeight.Bold,color=Color.White,fontSize=17.sp);Text("${b.serviceName} • ${b.staffName}\n${b.date}",color=Color.Gray)}
+            Column(horizontalAlignment=Alignment.End){Text(b.time,color=Gold,fontWeight=FontWeight.Bold);Text("R${b.price}",color=Color.White)}
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.horizontalScroll(rememberScrollState())){
+            FilterChip(b.paid,{scope.launch{dao.updateBooking(b.copy(paid=!b.paid))}},label={Text(if(b.paid)"Paid ✓" else "Mark Paid")})
+            FilterChip(b.done,{scope.launch{dao.updateBooking(b.copy(done=!b.done))}},label={Text(if(b.done)"Done ✓" else "Done")})
+            OutlinedButton(onClick={val msg="Hi ${b.client}, reminder: ${b.serviceName} on ${b.date} at ${b.time}. See you soon!";ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/27${b.phone.drop(1)}?text=${Uri.encode(msg)}")))}){Text("WhatsApp")}
+            OutlinedButton(onClick={
+                val salon=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon","My Salon")
+                val receipt="""✂️ $salon
+------------------------
+RECEIPT
+Client: ${b.client}
+Service: ${b.serviceName}
+Staff: ${b.staffName}
+Date: ${b.date} ${b.time}
+------------------------
+TOTAL: R${b.price}
+Status: ${if(b.paid)"PAID ✓" else "UNPAID"}
+------------------------
+Thank you! Powered by PANGAS"""
+                shareText(ctx,"Receipt ${b.client}",receipt)
+            }){Text("Receipt")}
+            OutlinedButton(onClick={
+                val prefs=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE)
+                val mac=prefs.getString("printer_mac",null)
+                if(mac.isNullOrBlank()) showPrinters=true
+                else printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
+            }){Text("🖨 Print")}
+            IconButton(onClick={scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
+        }
+    }}
+
+    if(showPrinters){
+        val printers=pairedPrinters(ctx)
+        AlertDialog(onDismissRequest={showPrinters=false},
+            confirmButton={TextButton(onClick={showPrinters=false}){Text("Close")}},
+            title={Text("Choose Printer")},
+            text={Column{
+                if(printers.isEmpty()) Text("No paired printer found.\n\n1. Turn printer ON\n2. Phone Settings > Bluetooth > Pair printer (PIN usually 0000 or 1234)\n3. Come back and tap Print again")
+                printers.forEach{(name,mac)->
+                    OutlinedButton(onClick={
+                        ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).edit().putString("printer_mac",mac).putString("printer_name",name).apply()
+                        showPrinters=false
+                        printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
+                    },Modifier.fillMaxWidth()){Text("$name\n$mac")}
+                    Spacer(Modifier.height(8.dp))
+                }
+            }})
+    }
+}
+@Composable fun BookingList(bookings:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope){
+    var q by remember{mutableStateOf("")}; var selected by remember{mutableStateOf("")}
+    val fmt=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault()); val dayFmt=SimpleDateFormat("EEE\ndd MMM",Locale.getDefault())
+    val days=(0..13).map{ val c=Calendar.getInstance(); c.add(Calendar.DAY_OF_YEAR,it); fmt.format(c.time) to dayFmt.format(c.time) }
+    LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item{Text("Calendar & Bookings",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
+        item{Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            FilterChip(selected=="",{selected=""},label={Text("All")})
+            days.forEach{(date,label)-> FilterChip(selected==date,{selected=if(selected==date)"" else date},label={Text(label)}) }
+        }}
+        if(selected.isNotEmpty()) item{Text("$selected • ${bookings.count{it.date==selected}} bookings • R${bookings.filter{it.date==selected}.sumOf{it.price}} expected",color=Gold)}
+        item{OutlinedTextField(q,{q=it},label={Text("Search client / phone")},modifier=Modifier.fillMaxWidth())}
+        items(bookings.filter{(selected.isEmpty()||it.date==selected)&&(it.client.contains(q,true)||it.phone.contains(q))},key={it.id}){BookingCard(it,dao,scope)}
+    }
+}
+@Composable fun ServiceList(services:List<ServiceEntity>,onAdd:(ServiceEntity)->Unit){
+    var name by remember{mutableStateOf("")};var price by remember{mutableStateOf("")};var mins by remember{mutableStateOf("30")}
+    LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+        item{Text("Services & Prices",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
+        items(services,key={it.id}){s->Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold);Text("${s.minutes} min",color=Color.Gray)};Text("R${s.price}",color=Gold,fontWeight=FontWeight.Bold)}}}}
+        item{OutlinedTextField(name,{name=it},label={Text("New service")},modifier=Modifier.fillMaxWidth())}
+        item{Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedTextField(price,{price=it},label={Text("Price R")},modifier=Modifier.weight(1f));OutlinedTextField(mins,{mins=it},label={Text("Minutes")},modifier=Modifier.weight(1f))}}
+        item{Button(onClick={if(name.isNotBlank()){onAdd(ServiceEntity(name=name,price=price.toIntOrNull()?:0,minutes=mins.toIntOrNull()?:30));name="";price=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Service",color=Color.Black)}}
+    }
+}
+@Composable fun StaffList(staff:List<StaffEntity>,bookings:List<BookingEntity>,onAdd:(StaffEntity)->Unit){
+    var name by remember{mutableStateOf("")};var comm by remember{mutableStateOf("40")}
+    LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item{Text("Staff & Commission",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
+        items(staff,key={it.id}){s->val earned=bookings.filter{it.staffName==s.name&&it.paid}.sumOf{it.price}
+            Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Column(Modifier.padding(16.dp)){Text(s.name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=17.sp);Text("Commission: ${s.commission}%",color=Color.Gray);Text("Sales paid: R$earned • Due: R${earned*s.commission/100}",color=Gold)}}}
+        item{OutlinedTextField(name,{name=it},label={Text("Staff name")},modifier=Modifier.fillMaxWidth())}
+        item{OutlinedTextField(comm,{comm=it},label={Text("Commission %")},modifier=Modifier.fillMaxWidth())}
+        item{Button(onClick={if(name.isNotBlank()){onAdd(StaffEntity(name=name,commission=comm.toIntOrNull()?:40));name=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Staff",color=Color.Black)}}
+    }
+}
+@Composable fun Money(bookings:List<BookingEntity>,prefs:android.content.SharedPreferences,dao:SalonDao,scope:CoroutineScope,services:List<ServiceEntity>,staff:List<StaffEntity>){
+    val paid=bookings.filter{it.paid}.sumOf{it.price};val owing=bookings.filter{!it.paid}.sumOf{it.price}
+    var salon by remember{mutableStateOf(prefs.getString("salon","My Salon")?:"My Salon")}
+    var license by remember{mutableStateOf(prefs.getString("license","")?:"")}
+    var importText by remember{mutableStateOf("")}; var msg by remember{mutableStateOf("")}
+    val ctx=LocalContext.current
+    Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        Text("Money Report",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)
+        Stat("Total Paid","R$paid",Modifier.fillMaxWidth());Stat("Unpaid / Owing","R$owing",Modifier.fillMaxWidth());Stat("Total Bookings","${bookings.size}",Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp));Text("Salon Settings",color=Gold,fontWeight=FontWeight.Bold)
+        OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
+        Button(onClick={prefs.edit().putString("salon",salon).apply()},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Salon Name",color=Color.Black)}
+        Text(if(isLicensed(prefs))"License: ACTIVE ✓ for $salon" else "Trial: ${trialDaysLeft(prefs)} days left. Activate license to unlock forever.",color=if(isLicensed(prefs))Color.Green else Gold)
+        OutlinedTextField(license,{license=it},label={Text("License key PANGAS-XXXX-XXXX")},modifier=Modifier.fillMaxWidth())
+        Button(onClick={prefs.edit().putString("salon",salon).putString("license",license.trim().uppercase()).apply();msg=if(license.trim().equals(licenseKeyFor(salon),true))"License activated ✓ Restart app" else "Wrong key for this salon name"},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Activate License",color=Color.Black)}
+        Spacer(Modifier.height(8.dp));Text("Backup & Restore",color=Gold,fontWeight=FontWeight.Bold)
+        Button(onClick={
+            val root=JSONObject(); root.put("salon",salon)
+            root.put("services",JSONArray().apply{services.forEach{put(JSONObject().put("name",it.name).put("price",it.price).put("minutes",it.minutes))}})
+            root.put("staff",JSONArray().apply{staff.forEach{put(JSONObject().put("name",it.name).put("commission",it.commission))}})
+            root.put("bookings",JSONArray().apply{bookings.forEach{put(JSONObject().put("client",it.client).put("phone",it.phone).put("serviceName",it.serviceName).put("price",it.price).put("staffName",it.staffName).put("commission",it.commission).put("date",it.date).put("time",it.time).put("paid",it.paid).put("done",it.done))}})
+            val send=Intent(Intent.ACTION_SEND).apply{type="text/plain";putExtra(Intent.EXTRA_SUBJECT,"PANGAS Salon Backup $salon");putExtra(Intent.EXTRA_TEXT,root.toString())}
+            ctx.startActivity(Intent.createChooser(send,"Save / Send Backup"))
+        },Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Export Backup (WhatsApp / Drive)",color=Color.Black)}
+        Button(onClick={
+            val today=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault()).format(Date())
+            val list=bookings.filter{it.date==today}
+            val report=buildString{
+                append("✂️ $salon - Daily Report $today\n------------------------\n")
+                append("Bookings: ${list.size}\nExpected: R${list.sumOf{it.price}}\nPaid: R${list.filter{it.paid}.sumOf{it.price}}\nUnpaid: R${list.filter{!it.paid}.sumOf{it.price}}\n\n")
+                append("STAFF:\n"); staff.forEach{st->val e=list.filter{it.staffName==st.name&&it.paid}.sumOf{it.price};append("${st.name}: Sales R$e • Commission R${e*st.commission/100}\n")}
+                append("\nBOOKINGS:\n"); list.sortedBy{it.time}.forEach{append("${it.time} ${it.client} - ${it.serviceName} R${it.price} ${if(it.paid)"PAID" else "UNPAID"}\n")}
+                append("\nPowered by PANGAS")
+            }
+            shareText(ctx,"Daily Report $today",report)
+        },Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=CardDark)){Text("Share Today's Report",color=Gold)}
+        OutlinedTextField(importText,{importText=it},label={Text("Paste backup text here to restore")},modifier=Modifier.fillMaxWidth().height(110.dp))
+        OutlinedButton(onClick={scope.launch{try{
+            val root=JSONObject(importText); val arr=root.optJSONArray("bookings")?:JSONArray()
+            for(i in 0 until arr.length()){val o=arr.getJSONObject(i);dao.insertBooking(BookingEntity(client=o.optString("client"),phone=o.optString("phone"),serviceName=o.optString("serviceName"),price=o.optInt("price"),staffName=o.optString("staffName"),commission=o.optInt("commission"),date=o.optString("date"),time=o.optString("time"),paid=o.optBoolean("paid"),done=o.optBoolean("done")))}
+            msg="Restored ${arr.length()} bookings ✓"
+        }catch(e:Exception){msg="Restore failed: wrong backup text"}}},Modifier.fillMaxWidth()){Text("Restore Backup")}
+        if(msg.isNotEmpty())Text(msg,color=Gold)
+        Text("Printer: "+(prefs.getString("printer_name",null)?:"Not set - tap Print on a booking to choose"),color=Color.Gray)
+        OutlinedButton(onClick={prefs.edit().remove("printer_mac").remove("printer_name").apply();msg="Printer cleared. Tap Print to choose again."},Modifier.fillMaxWidth()){Text("Forget Printer / Change Printer")}
+        Text("Data saved offline in Room. Export backup weekly.",color=Color.Gray,fontSize=12.sp)
+    }
+}
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun AddBooking(services:List<ServiceEntity>,staff:List<StaffEntity>,today:String,onDismiss:()->Unit,onSave:(BookingEntity)->Unit){
+    var client by remember{mutableStateOf("")};var phone by remember{mutableStateOf("")};var time by remember{mutableStateOf("10:00")};var date by remember{mutableStateOf(today)}
+    var service by remember{mutableStateOf(services.first())};var worker by remember{mutableStateOf(staff.first())}
+    AlertDialog(onDismissRequest=onDismiss,confirmButton={Button(onClick={if(client.isNotBlank())onSave(BookingEntity(client=client,phone=phone,serviceName=service.name,price=service.price,staffName=worker.name,commission=worker.commission,date=date,time=time))},colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save",color=Color.Black)}},
+    dismissButton={TextButton(onClick=onDismiss){Text("Cancel")}},title={Text("New Booking")},
+    text={Column(verticalArrangement=Arrangement.spacedBy(10.dp),modifier=Modifier.verticalScroll(rememberScrollState())){
+        OutlinedTextField(client,{client=it},label={Text("Client name")});OutlinedTextField(phone,{phone=it},label={Text("Phone 082...")})
+        OutlinedTextField(date,{date=it},label={Text("Date yyyy-MM-dd")});OutlinedTextField(time,{time=it},label={Text("Time HH:mm")})
+        Text("Service",color=Gold);services.forEach{FilterChip(service==it,{service=it},label={Text("${it.name} R${it.price}")})}
+        Text("Staff",color=Gold);staff.forEach{FilterChip(worker==it,{worker=it},label={Text(it.name)})}
+    }})
+}
+@Composable fun LicenseScreen(prefs:android.content.SharedPreferences){
+    var salon by remember{mutableStateOf(prefs.getString("salon","")?:"")}
+    var key by remember{mutableStateOf("")}; var err by remember{mutableStateOf("")}; var done by remember{mutableStateOf(false)}
+    Column(Modifier.fillMaxSize().background(Dark).padding(24.dp),verticalArrangement=Arrangement.Center){
+        Text("🔒",fontSize=44.sp);Text("Trial Expired",color=Gold,fontWeight=FontWeight.Black,fontSize=28.sp)
+        Text("Enter salon name exactly as given to PANGAS and your license key to unlock forever.",color=Color.Gray)
+        Spacer(Modifier.height(16.dp))
+        OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(key,{key=it},label={Text("PANGAS-XXXX-XXXX")},modifier=Modifier.fillMaxWidth())
+        if(err.isNotEmpty())Text(err,color=Color.Red)
+        if(done)Text("Activated ✓ Close and reopen app.",color=Color.Green)
+        Button(onClick={if(key.trim().equals(licenseKeyFor(salon),true)){prefs.edit().putString("salon",salon.trim()).putString("license",key.trim().uppercase()).apply();done=true}else err="Wrong key for this salon name"},Modifier.fillMaxWidth().height(54.dp),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Activate",color=Color.Black,fontWeight=FontWeight.Bold)}
+        Text("Buy license: WhatsApp PANGAS with your salon name.",color=Color.DarkGray,modifier=Modifier.padding(top=16.dp))
+    }
+}
