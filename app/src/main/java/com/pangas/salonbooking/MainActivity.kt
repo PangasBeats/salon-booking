@@ -56,7 +56,7 @@ val Gold = Color(0xFFFFC107); val Dark = Color(0xFF0F0F14); val CardDark = Color
     @Query("SELECT * FROM staff ORDER BY id") fun staff(): Flow<List<StaffEntity>>
     @Query("SELECT * FROM bookings ORDER BY date,time") fun bookings(): Flow<List<BookingEntity>>
     @Insert suspend fun insertService(s:ServiceEntity); @Insert suspend fun insertStaff(s:StaffEntity); @Insert suspend fun insertBooking(b:BookingEntity)
-    @Update suspend fun updateBooking(b:BookingEntity); @Delete suspend fun deleteBooking(b:BookingEntity)
+    @Update suspend fun updateBooking(b:BookingEntity); @Delete suspend fun deleteBooking(b:BookingEntity); @Delete suspend fun deleteService(s:ServiceEntity); @Delete suspend fun deleteStaff(s:StaffEntity)
     @Query("SELECT COUNT(*) FROM services") suspend fun serviceCount():Int
 }
 @Database(entities=[ServiceEntity::class,StaffEntity::class,BookingEntity::class], version=1, exportSchema=false)
@@ -186,8 +186,8 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
             when(tab){
                 0->Dashboard(bookings.filter{it.date==today},dao,scope)
                 1->BookingList(bookings,dao,scope)
-                2->ServiceList(services){scope.launch{dao.insertService(it)}}
-                3->StaffList(staff,bookings){scope.launch{dao.insertStaff(it)}}
+                2->ServiceList(services,onDelete={scope.launch{dao.deleteService(it)}}){scope.launch{dao.insertService(it)}}
+                3->StaffList(staff,bookings,onDelete={scope.launch{dao.deleteStaff(it)}}){scope.launch{dao.insertStaff(it)}}
                 4->Money(bookings,prefs,dao,scope,services,staff)
             }}}
         if(showAdd && services.isNotEmpty() && staff.isNotEmpty())
@@ -292,26 +292,30 @@ Thank you! Powered by PANGAS"""
         items(bookings.filter{(selected.isEmpty()||it.date==selected)&&(it.client.contains(q,true)||it.phone.contains(q))},key={it.id}){BookingCard(it,dao,scope)}
     }
 }
-@Composable fun ServiceList(services:List<ServiceEntity>,onAdd:(ServiceEntity)->Unit){
+@Composable fun ServiceList(services:List<ServiceEntity>,onDelete:(ServiceEntity)->Unit,onAdd:(ServiceEntity)->Unit){
+    var toDelete by remember{mutableStateOf<ServiceEntity?>(null)}
     var name by remember{mutableStateOf("")};var price by remember{mutableStateOf("")};var mins by remember{mutableStateOf("30")}
     LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
         item{Text("Services & Prices",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
-        items(services,key={it.id}){s->Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold);Text("${s.minutes} min",color=Color.Gray)};Text("R${s.price}",color=Gold,fontWeight=FontWeight.Bold)}}}
+        items(services,key={it.id}){s->Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold);Text("${s.minutes} min",color=Color.Gray)};Row(verticalAlignment=Alignment.CenterVertically){Text("R${s.price}",color=Gold,fontWeight=FontWeight.Bold);IconButton(onClick={toDelete=s}){Icon(Icons.Default.Delete,null,tint=Color.Red)}}}}}
         item{OutlinedTextField(name,{name=it},label={Text("New service")},modifier=Modifier.fillMaxWidth())}
         item{Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedTextField(price,{price=it},label={Text("Price R")},modifier=Modifier.weight(1f));OutlinedTextField(mins,{mins=it},label={Text("Minutes")},modifier=Modifier.weight(1f))}}
         item{Button(onClick={if(name.isNotBlank()){onAdd(ServiceEntity(name=name,price=price.toIntOrNull()?:0,minutes=mins.toIntOrNull()?:30));name="";price=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Service",color=Color.Black)}}
     }
+    toDelete?.let{s->AlertDialog(onDismissRequest={toDelete=null},title={Text("Delete service?")},text={Text("Remove ${s.name} (R${s.price})? Old bookings keep their price.")},confirmButton={TextButton(onClick={onDelete(s);toDelete=null}){Text("Delete",color=Color.Red)}},dismissButton={TextButton(onClick={toDelete=null}){Text("Cancel")}})}
 }
-@Composable fun StaffList(staff:List<StaffEntity>,bookings:List<BookingEntity>,onAdd:(StaffEntity)->Unit){
+@Composable fun StaffList(staff:List<StaffEntity>,bookings:List<BookingEntity>,onDelete:(StaffEntity)->Unit,onAdd:(StaffEntity)->Unit){
+    var toDelete by remember{mutableStateOf<StaffEntity?>(null)}
     var name by remember{mutableStateOf("")};var comm by remember{mutableStateOf("40")}
     LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item{Text("Staff & Commission",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
         items(staff,key={it.id}){s->val earned=bookings.filter{it.staffName==s.name&&it.paid}.sumOf{it.price}
-            Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Column(Modifier.padding(16.dp)){Text(s.name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=17.sp);Text("Commission: ${s.commission}%",color=Color.Gray);Text("Sales paid: R$earned • Due: R${earned*s.commission/100}",color=Gold)}}}
+            Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=17.sp);Text("Commission: ${s.commission}%",color=Color.Gray);Text("Sales paid: R$earned • Due: R${earned*s.commission/100}",color=Gold)};IconButton(onClick={toDelete=s}){Icon(Icons.Default.Delete,null,tint=Color.Red)}}}}
         item{OutlinedTextField(name,{name=it},label={Text("Staff name")},modifier=Modifier.fillMaxWidth())}
         item{OutlinedTextField(comm,{comm=it},label={Text("Commission %")},modifier=Modifier.fillMaxWidth())}
         item{Button(onClick={if(name.isNotBlank()){onAdd(StaffEntity(name=name,commission=comm.toIntOrNull()?:40));name=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Staff",color=Color.Black)}}
     }
+    toDelete?.let{s->AlertDialog(onDismissRequest={toDelete=null},title={Text("Delete staff?")},text={Text("Remove ${s.name}? Old bookings and commission history stay in reports.")},confirmButton={TextButton(onClick={onDelete(s);toDelete=null}){Text("Delete",color=Color.Red)}},dismissButton={TextButton(onClick={toDelete=null}){Text("Cancel")}})}
 }
 @Composable fun Money(bookings:List<BookingEntity>,prefs:android.content.SharedPreferences,dao:SalonDao,scope:CoroutineScope,services:List<ServiceEntity>,staff:List<StaffEntity>){
     val paid=bookings.filter{it.paid}.sumOf{it.price};val owing=bookings.filter{!it.paid}.sumOf{it.price}
