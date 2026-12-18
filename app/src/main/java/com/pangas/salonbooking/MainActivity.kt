@@ -40,6 +40,8 @@ import java.util.concurrent.TimeUnit
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.widget.Toast
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.flow.first
 
 val Gold = Color(0xFFFFC107); val Dark = Color(0xFF0F0F14); val CardDark = Color(0xFF1C1C24)
 
@@ -169,6 +171,30 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
     val services by dao.services().collectAsStateWithLifecycle(emptyList())
     val staff by dao.staff().collectAsStateWithLifecycle(emptyList())
     val bookings by dao.bookings().collectAsStateWithLifecycle(emptyList())
+    LaunchedEffect(Unit){
+        val code=(prefs.getString("salon_code","")?:"").trim().uppercase()
+        if(code.isNotBlank()){
+            FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings")
+            .addSnapshotListener{snap,_->
+                snap?.documents?.forEach{doc->
+                    if(doc.getBoolean("imported")!=true){
+                        val seen=prefs.getStringSet("imported_ids",emptySet())?:emptySet()
+                        if(doc.id !in seen){
+                            prefs.edit().putStringSet("imported_ids",seen+doc.id).apply()
+                            scope.launch{
+                                val staffName=doc.getString("staffName")?:"Any staff"
+                                val comm=dao.staff().first().firstOrNull{it.name==staffName}?.commission?:0
+                                val b=BookingEntity(client=doc.getString("client")?:"Client",phone=doc.getString("phone")?:"",serviceName=doc.getString("serviceName")?:"Service",price=(doc.getLong("price")?:0).toInt(),staffName=staffName,commission=comm,date=doc.getString("date")?:"",time=doc.getString("time")?:"")
+                                dao.insertBooking(b); scheduleReminder(ctx,b)
+                                doc.reference.update("imported",true)
+                                Toast.makeText(ctx,"New online booking: "+b.client+" "+b.date+" "+b.time,Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     MaterialTheme(colorScheme=darkColorScheme(primary=Gold,background=Dark,surface=CardDark)){
         if(!unlocked){ PinScreen(prefs){unlocked=true}; return@MaterialTheme }
@@ -320,6 +346,7 @@ Thank you! Powered by PANGAS"""
 @Composable fun Money(bookings:List<BookingEntity>,prefs:android.content.SharedPreferences,dao:SalonDao,scope:CoroutineScope,services:List<ServiceEntity>,staff:List<StaffEntity>){
     val paid=bookings.filter{it.paid}.sumOf{it.price};val owing=bookings.filter{!it.paid}.sumOf{it.price}
     var salon by remember{mutableStateOf(prefs.getString("salon","My Salon")?:"My Salon")}
+    var salonCode by remember{mutableStateOf(prefs.getString("salon_code","")?:"")}
     var license by remember{mutableStateOf(prefs.getString("license","")?:"")}
     var importText by remember{mutableStateOf("")}; var msg by remember{mutableStateOf("")}
     val ctx=LocalContext.current
@@ -329,6 +356,19 @@ Thank you! Powered by PANGAS"""
         Spacer(Modifier.height(8.dp));Text("Salon Settings",color=Gold,fontWeight=FontWeight.Bold)
         OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
         Button(onClick={prefs.edit().putString("salon",salon).apply()},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Salon Name",color=Color.Black)}
+        Spacer(Modifier.height(8.dp));Text("Online Bookings (Client App)",color=Gold,fontWeight=FontWeight.Bold)
+        OutlinedTextField(salonCode,{salonCode=it.uppercase().filter{c->c.isLetterOrDigit()}},label={Text("Salon code e.g. FRESHCUTS1")},modifier=Modifier.fillMaxWidth())
+        Text("Clients enter this code in Salon Booking app. Keep it unique.",color=Color.Gray,fontSize=12.sp)
+        Button(onClick={
+            if(salonCode.length<4){msg="Salon code too short, use 4+ letters/numbers"}
+            else{
+                prefs.edit().putString("salon",salon).putString("salon_code",salonCode).apply()
+                val data=hashMapOf<String,Any>("name" to salon,"services" to services.map{hashMapOf("name" to it.name,"price" to it.price,"minutes" to it.minutes)},"staff" to staff.map{it.name})
+                FirebaseFirestore.getInstance().collection("salons").document(salonCode).set(data)
+                    .addOnSuccessListener{msg="Published online. Code: "+salonCode+". Restart app to start receiving bookings."}
+                    .addOnFailureListener{msg="Publish failed: check internet"}
+            }
+        },Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Publish Salon Online",color=Color.Black,fontWeight=FontWeight.Bold)}
         Text(if(isLicensed(prefs))"License: ACTIVE ✓ for $salon" else "Trial: ${trialDaysLeft(prefs)} days left. Activate license to unlock forever.",color=if(isLicensed(prefs))Color.Green else Gold)
         OutlinedTextField(license,{license=it},label={Text("License key PANGAS-XXXX-XXXX")},modifier=Modifier.fillMaxWidth())
         Button(onClick={prefs.edit().putString("salon",salon).putString("license",license.trim().uppercase()).apply();msg=if(license.trim().equals(licenseKeyFor(salon),true))"License activated ✓ Restart app" else "Wrong key for this salon name"},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Activate License",color=Color.Black)}
