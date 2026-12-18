@@ -299,8 +299,8 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
             }}
         ){pad-> Box(Modifier.padding(pad).fillMaxSize()){
             when(tab){
-                0->Dashboard(bookings.filter{it.date==today},dao,scope)
-                1->BookingList(bookings,dao,scope)
+                0->Dashboard(bookings.filter{it.date==today},dao,scope){editBooking=it}
+                1->BookingList(bookings,dao,scope){editBooking=it}
                 2->ServiceList(services,onDelete={scope.launch{dao.deleteService(it)}}){scope.launch{dao.insertService(it)}}
                 3->StaffList(staff,bookings,onDelete={scope.launch{dao.deleteStaff(it)}}){scope.launch{dao.insertStaff(it)}}
                 4->Money(bookings,prefs,dao,scope,services,staff)
@@ -329,15 +329,15 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
 
 @Composable fun Stat(t:String,v:String,m:Modifier=Modifier){Card(m,colors=CardDefaults.cardColors(containerColor=CardDark),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(16.dp)){Text(t,color=Color.Gray,fontSize=12.sp);Text(v,color=Gold,fontWeight=FontWeight.Bold,fontSize=20.sp)}}}
 
-@Composable fun Dashboard(today:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope){
+@Composable fun Dashboard(today:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope,onEdit:(BookingEntity)->Unit={}){
     LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item{Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){Stat("Today","${today.size}",Modifier.weight(1f));Stat("Expected","R${today.sumOf{it.price}}",Modifier.weight(1f));Stat("Paid","R${today.filter{it.paid}.sumOf{it.price}}",Modifier.weight(1f))}}
         item{Text("Today's Appointments",fontWeight=FontWeight.Bold,fontSize=18.sp,color=Color.White)}
-        items(today,key={it.id}){BookingCard(it,dao,scope)}
+        items(today,key={it.id}){BookingCard(it,dao,scope,onEdit)}
         if(today.isEmpty())item{Text("No bookings today. Tap + to add.",color=Color.Gray)}
     }
 }
-@Composable fun BookingCard(b:BookingEntity,dao:SalonDao,scope:CoroutineScope){
+@Composable fun BookingCard(b:BookingEntity,dao:SalonDao,scope:CoroutineScope,onEdit:(BookingEntity)->Unit={}){
     val ctx=LocalContext.current
     var showPrinters by remember{mutableStateOf(false)}
     Card(colors=CardDefaults.cardColors(containerColor=CardDark),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(16.dp)){
@@ -372,7 +372,7 @@ Thank you! Powered by PANGAS"""
                 if(mac.isNullOrBlank()) showPrinters=true
                 else printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
             }){Text("🖨 Print")}
-            TextButton(onClick={editBooking=b}){Text("✏️ Edit")}
+            TextButton(onClick={onEdit(b)}){Text("✏️ Edit")}
                     IconButton(onClick={scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
         }
     }}
@@ -395,7 +395,7 @@ Thank you! Powered by PANGAS"""
             }})
     }
 }
-@Composable fun BookingList(bookings:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope){
+@Composable fun BookingList(bookings:List<BookingEntity>,dao:SalonDao,scope:CoroutineScope,onEdit:(BookingEntity)->Unit={}){
     var q by remember{mutableStateOf("")}; var selected by remember{mutableStateOf("")}
     val fmt=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault()); val dayFmt=SimpleDateFormat("EEE\ndd MMM",Locale.getDefault())
     val days=(0..13).map{ val c=Calendar.getInstance(); c.add(Calendar.DAY_OF_YEAR,it); fmt.format(c.time) to dayFmt.format(c.time) }
@@ -407,7 +407,7 @@ Thank you! Powered by PANGAS"""
         }}
         if(selected.isNotEmpty()) item{Text("$selected • ${bookings.count{it.date==selected}} bookings • R${bookings.filter{it.date==selected}.sumOf{it.price}} expected",color=Gold)}
         item{OutlinedTextField(q,{q=it},label={Text("Search client / phone")},modifier=Modifier.fillMaxWidth())}
-        items(bookings.filter{(selected.isEmpty()||it.date==selected)&&(it.client.contains(q,true)||it.phone.contains(q))},key={it.id}){BookingCard(it,dao,scope)}
+        items(bookings.filter{(selected.isEmpty()||it.date==selected)&&(it.client.contains(q,true)||it.phone.contains(q))},key={it.id}){BookingCard(it,dao,scope,onEdit)}
     }
 }
 @Composable fun ServiceList(services:List<ServiceEntity>,onDelete:(ServiceEntity)->Unit,onAdd:(ServiceEntity)->Unit){
