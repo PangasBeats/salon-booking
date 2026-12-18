@@ -260,6 +260,13 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
     val services by dao.services().collectAsStateWithLifecycle(emptyList())
     val staff by dao.staff().collectAsStateWithLifecycle(emptyList())
     val bookings by dao.bookings().collectAsStateWithLifecycle(emptyList())
+    LaunchedEffect(services,staff){
+        val code=prefs.getString("salon_code","")?:""
+        if(code.length>=4 && services.isNotEmpty() && staff.isNotEmpty()){
+            val data=hashMapOf<String,Any>("name" to (prefs.getString("salon","My Salon")?:"My Salon"),"services" to services.map{hashMapOf("name" to it.name,"price" to it.price,"minutes" to it.minutes)},"staff" to staff.map{it.name})
+            try{com.google.firebase.firestore.FirebaseFirestore.getInstance().collection("salons").document(code).set(data)}catch(e:Exception){}
+        }
+    }
     LaunchedEffect(Unit){
         val code=(prefs.getString("salon_code","")?:"").trim().uppercase()
         if(false){ // moved to BookingService
