@@ -296,7 +296,7 @@ Thank you! Powered by PANGAS"""
     var name by remember{mutableStateOf("")};var price by remember{mutableStateOf("")};var mins by remember{mutableStateOf("30")}
     LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
         item{Text("Services & Prices",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
-        items(services,key={it.id}){s->Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold);Text("${s.minutes} min",color=Color.Gray)};Text("R${s.price}",color=Gold,fontWeight=FontWeight.Bold)}}}}
+        items(services,key={it.id}){s->Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold);Text("${s.minutes} min",color=Color.Gray)};Text("R${s.price}",color=Gold,fontWeight=FontWeight.Bold)}}}
         item{OutlinedTextField(name,{name=it},label={Text("New service")},modifier=Modifier.fillMaxWidth())}
         item{Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedTextField(price,{price=it},label={Text("Price R")},modifier=Modifier.weight(1f));OutlinedTextField(mins,{mins=it},label={Text("Minutes")},modifier=Modifier.weight(1f))}}
         item{Button(onClick={if(name.isNotBlank()){onAdd(ServiceEntity(name=name,price=price.toIntOrNull()?:0,minutes=mins.toIntOrNull()?:30));name="";price=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Service",color=Color.Black)}}
