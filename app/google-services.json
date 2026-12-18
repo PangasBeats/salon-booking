@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "790787656810",
+    "project_id": "pangas-salon",
+    "storage_bucket": "pangas-salon.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:790787656810:android:fda6ba9230cb8706ffce13",
+        "android_client_info": {
+          "package_name": "com.pangas.salonbooking"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCSTk3N6aY5jHTy3ssrDvMA9rxuaPwOh1s"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:790787656810:android:6fed4c11a15295b3ffce13",
+        "android_client_info": {
+          "package_name": "com.pangas.salonclient"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCSTk3N6aY5jHTy3ssrDvMA9rxuaPwOh1s"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
