@@ -174,7 +174,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
         if(!unlocked){ PinScreen(prefs){unlocked=true}; return@MaterialTheme }
         if(!isLicensed(prefs) && trialDaysLeft(prefs)<=0){ LicenseScreen(prefs); return@MaterialTheme }
         Scaffold(containerColor=Dark,
-            topBar={TopAppBar(title={Column{Text((prefs.getString("salon","")?:"").ifBlank{"My Salon"}.uppercase(),color=Gold,fontWeight=FontWeight.Black,fontSize=22.sp,maxLines=1);Text("Salon Booking by PANGAS • "+if(isLicensed(prefs))"Licensed ✓" else "Trial ${trialDaysLeft(prefs)}d left",color=Color.Gray,fontSize=12.sp)}},
+            topBar={TopAppBar(title={Column{Text((prefs.getString("salon","")?:"").ifBlank{"My Salon"}.uppercase(),color=Gold,fontWeight=FontWeight.Black,fontSize=22.sp,maxLines=1);Text("Salon Manager by PANGAS • "+if(isLicensed(prefs))"Licensed ✓" else "Trial ${trialDaysLeft(prefs)}d left",color=Color.Gray,fontSize=12.sp)}},
                 actions={IconButton(onClick={unlocked=false}){Icon(Icons.Default.Lock,null,tint=Gold)}},
                 colors=TopAppBarDefaults.topAppBarColors(containerColor=Dark))},
             floatingActionButton={if(tab<=1) FloatingActionButton(onClick={showAdd=true},containerColor=Gold){Icon(Icons.Default.Add,null,tint=Color.Black)}},
@@ -366,7 +366,7 @@ Thank you! Powered by PANGAS"""
         Spacer(Modifier.height(8.dp));Text("About",color=Gold,fontWeight=FontWeight.Bold)
         Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
             Text("PANGAS",color=Gold,fontWeight=FontWeight.Black,fontSize=20.sp)
-            Text("Salon Booking v6",color=Color.White,fontWeight=FontWeight.Bold)
+            Text("Salon Manager v6",color=Color.White,fontWeight=FontWeight.Bold)
             Text("Bookings, services, staff commission, receipts, reminders and money reports for salons & barbershops. Works offline, no internet needed.",color=Color.Gray)
             Text("Made by PANGAS - offline business apps for South African shops.",color=Color.Gray)
             Button(onClick={ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/27634574036?text=Hi%20PANGAS%2C%20I%20use%20Salon%20Booking%20and%20I%20need%20help%20%2F%20a%20license")))},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("WhatsApp PANGAS",color=Color.Black,fontWeight=FontWeight.Bold)}
