@@ -30,6 +30,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.media.RingtoneManager
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.ActivityCompat
@@ -112,6 +114,35 @@ fun scheduleReminder(ctx:Context,b:BookingEntity){
         WorkManager.getInstance(ctx).enqueue(req)
     }catch(e:Exception){}
 }
+
+fun showHeadsUp(ctx:Context,title:String,text:String){
+    val channelId="bookings_v2"
+    val nm=ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    if(Build.VERSION.SDK_INT>=26){
+        val channel=NotificationChannel(channelId,"New Bookings",NotificationManager.IMPORTANCE_HIGH).apply{
+            description="New online salon bookings"
+            enableVibration(true)
+            vibrationPattern=longArrayOf(0,300,200,300)
+            setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),null)
+            lockscreenVisibility=android.app.Notification.VISIBILITY_PUBLIC
+        }
+        nm.createNotificationChannel(channel)
+    }
+    val intent=Intent(ctx,MainActivity::class.java).apply{flags=Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP}
+    val pending=PendingIntent.getActivity(ctx,System.currentTimeMillis().toInt(),intent,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    val notif=NotificationCompat.Builder(ctx,channelId)
+        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setContentTitle(title).setContentText(text)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setVibrate(longArrayOf(0,300,200,300))
+        .setAutoCancel(true).setContentIntent(pending).build()
+    try{NotificationManagerCompat.from(ctx).notify((System.currentTimeMillis()%100000).toInt(),notif)}catch(e:SecurityException){}
+}
+
 fun shareText(ctx:Context,subject:String,text:String){
     val i=Intent(Intent.ACTION_SEND).apply{type="text/plain";putExtra(Intent.EXTRA_SUBJECT,subject);putExtra(Intent.EXTRA_TEXT,text)}
     ctx.startActivity(Intent.createChooser(i,subject))
@@ -187,7 +218,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
                                 val b=BookingEntity(client=doc.getString("client")?:"Client",phone=doc.getString("phone")?:"",serviceName=doc.getString("serviceName")?:"Service",price=(doc.getLong("price")?:0).toInt(),staffName=staffName,commission=comm,date=doc.getString("date")?:"",time=doc.getString("time")?:"")
                                 dao.insertBooking(b); scheduleReminder(ctx,b)
                                 doc.reference.update("imported",true)
-                                Toast.makeText(ctx,"New online booking: "+b.client+" "+b.date+" "+b.time,Toast.LENGTH_LONG).show()
+                                showHeadsUp(ctx,"New online booking: ${b.client}","${b.serviceName} - ${b.date} ${b.time} - R${b.price} - ${b.phone}")
                             }
                         }
                     }
