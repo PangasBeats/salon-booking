@@ -4,6 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import android.os.IBinder
+import android.app.Service
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.*
@@ -181,10 +186,63 @@ fun pairedPrinters(ctx:Context):List<Pair<String,String>>{
     }catch(e:SecurityException){ emptyList() }
 }
 
+
+fun timeToMin(t:String):Int{val a=t.trim().split(":");return if(a.size==2)(a[0].toIntOrNull()?:0)*60+(a[1].toIntOrNull()?:0) else 0}
+fun clashBooking(bookings:List<BookingEntity>,services:List<ServiceEntity>,staffName:String,date:String,time:String,serviceName:String):BookingEntity?{
+ val start=timeToMin(time);val dur=services.firstOrNull{it.name==serviceName}?.minutes?:60;val end=start+dur
+ return bookings.firstOrNull{b->b.staffName==staffName&&b.date==date&&!b.done&&run{val bs=timeToMin(b.time);val bd=services.firstOrNull{it.name==b.serviceName}?.minutes?:60;start<bs+bd&&bs<end}}
+}
+
+
+class BookingService:Service(){
+ override fun onBind(i:Intent?):IBinder?=null
+ override fun onStartCommand(i:Intent?,f:Int,id:Int):Int{
+  val nm=getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+  if(Build.VERSION.SDK_INT>=26) nm.createNotificationChannel(NotificationChannel("salon_service","Salon Service",NotificationManager.IMPORTANCE_LOW))
+  val pi=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+  val n=NotificationCompat.Builder(this,"salon_service").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("MY SALON").setContentText("Listening for bookings").setContentIntent(pi).setOngoing(true).build()
+  try{startForeground(9001,n)}catch(e:Exception){}
+  if(!listening){listening=true;listen()}
+  return START_STICKY
+ }
+ fun listen(){
+  val prefs=getSharedPreferences("pangas",Context.MODE_PRIVATE)
+  val code=(prefs.getString("salon_code","")?:"").trim().uppercase()
+  if(code.isBlank()){listening=false;return}
+  val dao=SalonDb.get(this).dao()
+  FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").addSnapshotListener{snap,_->
+   snap?.documents?.forEach{doc->
+    if(doc.getBoolean("imported")!=true){
+     val seen=prefs.getStringSet("imported_ids",emptySet())?:emptySet()
+     if(doc.id !in seen){
+      prefs.edit().putStringSet("imported_ids",seen+doc.id).apply()
+      CoroutineScope(Dispatchers.IO).launch{
+       val staffName=doc.getString("staffName")?:"Any staff"
+       val comm=dao.staff().first().firstOrNull{it.name==staffName}?.commission?:0
+       val b=BookingEntity(client=doc.getString("client")?:"Client",phone=doc.getString("phone")?:"",serviceName=doc.getString("serviceName")?:"Service",price=(doc.getLong("price")?:0).toInt(),staffName=staffName,commission=comm,date=doc.getString("date")?:"",time=doc.getString("time")?:"")
+       val clash=clashBooking(dao.bookings().first(),dao.services().first(),b.staffName,b.date,b.time,b.serviceName)
+       if(clash!=null){
+        doc.reference.update("imported",true)
+        showHeadsUp(this@BookingService,"⚠️ Double booking blocked","${b.staffName} already has ${clash.client} ${clash.date} ${clash.time}. New: ${b.client} ${b.time}")
+       }else{
+        dao.insertBooking(b);scheduleReminder(this@BookingService,b)
+        doc.reference.update("imported",true)
+        showHeadsUp(this@BookingService,"New online booking: ${b.client}","${b.serviceName} - ${b.date} ${b.time} - R${b.price} - ${b.phone}")
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+ companion object{var listening=false}
+}
+
 class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.onCreate(s)
         if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
             ActivityCompat.requestPermissions(this,arrayOf(android.Manifest.permission.POST_NOTIFICATIONS,android.Manifest.permission.BLUETOOTH_CONNECT),1)
-        setContent{ SalonApp() } } }
+        try{ if(android.os.Build.VERSION.SDK_INT>=26) startForegroundService(android.content.Intent(this,BookingService::class.java)) else startService(android.content.Intent(this,BookingService::class.java)) }catch(e:Exception){}
+ setContent{ SalonApp() } } }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun SalonApp(){
@@ -204,7 +262,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
     val bookings by dao.bookings().collectAsStateWithLifecycle(emptyList())
     LaunchedEffect(Unit){
         val code=(prefs.getString("salon_code","")?:"").trim().uppercase()
-        if(code.isNotBlank()){
+        if(false){ // moved to BookingService
             FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings")
             .addSnapshotListener{snap,_->
                 snap?.documents?.forEach{doc->
@@ -248,7 +306,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
                 4->Money(bookings,prefs,dao,scope,services,staff)
             }}}
         if(showAdd && services.isNotEmpty() && staff.isNotEmpty())
-            AddBooking(services,staff,today,{showAdd=false}){scope.launch{dao.insertBooking(it)};scheduleReminder(ctx,it);showAdd=false}
+            AddBooking(services,staff,today,{showAdd=false}){val clash=clashBooking(bookings,services,it.staffName,it.date,it.time,it.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${it.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.insertBooking(it)};scheduleReminder(ctx,it);showAdd=false}}
     }
 }
 
