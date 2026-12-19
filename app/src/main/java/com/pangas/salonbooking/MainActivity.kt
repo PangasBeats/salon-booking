@@ -194,6 +194,12 @@ fun clashBooking(bookings:List<BookingEntity>,services:List<ServiceEntity>,staff
 }
 
 
+fun deleteCloudBooking(ctx:Context,b:BookingEntity){
+ val code=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon_code","")?:""
+ if(code.isBlank())return
+ FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings")
+ .whereEqualTo("date",b.date).whereEqualTo("time",b.time).whereEqualTo("client",b.client)
+ .get().addOnSuccessListener{it.documents.forEach{d->d.reference.delete()}}}
 class BookingService:Service(){
  override fun onBind(i:Intent?):IBinder?=null
  override fun onStartCommand(i:Intent?,f:Int,id:Int):Int{
@@ -211,6 +217,7 @@ class BookingService:Service(){
   if(code.isBlank()){listening=false;return}
   val dao=SalonDb.get(this).dao()
   FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").addSnapshotListener{snap,_->
+   snap?.documentChanges?.filter{it.type==com.google.firebase.firestore.DocumentChange.Type.REMOVED}?.forEach{ch->val d=ch.document;kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{val hit=dao.bookings().first().filter{it.client==(d.getString("client")?:"")&&it.date==(d.getString("date")?:"")&&it.time==(d.getString("time")?:"")};hit.forEach{dao.deleteBooking(it)};if(hit.isNotEmpty())showHeadsUp(this@BookingService,"❌ Booking cancelled",(d.getString("client")?:"")+" "+(d.getString("date")?:"")+" "+(d.getString("time")?:""))}}
    snap?.documents?.forEach{doc->
     if(doc.getBoolean("imported")!=true){
      val seen=prefs.getStringSet("imported_ids",emptySet())?:emptySet()
@@ -313,9 +320,9 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
                 4->Money(bookings,prefs,dao,scope,services,staff)
             }}}
         if(showAdd && services.isNotEmpty() && staff.isNotEmpty())
-            AddBooking(services,staff,today,{showAdd=false}){val clash=clashBooking(bookings,services,it.staffName,it.date,it.time,it.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${it.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.insertBooking(it)};scheduleReminder(ctx,it);showAdd=false}}
+            AddBooking(services,staff,today,{showAdd=false}){val clash=clashBooking(bookings,services,it.staffName,it.date,it.time,it.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${it.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.insertBooking(it)};addCloudBooking(ctx,it,services.firstOrNull{x->x.name==it.serviceName}?.minutes?:60);scheduleReminder(ctx,it);showAdd=false}}
         if(editBooking!=null && services.isNotEmpty() && staff.isNotEmpty())
-            AddBooking(services,staff,today,{editBooking=null},existing=editBooking){nb->val clash=clashBooking(bookings.filter{it.id!=nb.id},services,nb.staffName,nb.date,nb.time,nb.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${nb.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{scope.launch{dao.updateBooking(nb)};scheduleReminder(ctx,nb);editBooking=null}}
+            AddBooking(services,staff,today,{editBooking=null},existing=editBooking){nb->val clash=clashBooking(bookings.filter{it.id!=nb.id},services,nb.staffName,nb.date,nb.time,nb.serviceName);if(clash!=null){android.widget.Toast.makeText(ctx,"Double booking blocked: ${nb.staffName} already has ${clash.client} ${clash.date} ${clash.time}",android.widget.Toast.LENGTH_LONG).show()}else{val ob=editBooking;if(ob!=null&&(ob.date!=nb.date||ob.time!=nb.time||ob.staffName!=nb.staffName)){deleteCloudBooking(ctx,ob);addCloudBooking(ctx,nb,services.firstOrNull{x->x.name==nb.serviceName}?.minutes?:60)};scope.launch{dao.updateBooking(nb)};scheduleReminder(ctx,nb);editBooking=null}}
     }
 }
 
@@ -380,7 +387,7 @@ Thank you! Powered by PANGAS"""
                 else printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
             }){Text("🖨 Print")}
             TextButton(onClick={onEdit(b)}){Text("✏️ Edit")}
-                    IconButton(onClick={scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
+                    IconButton(onClick={deleteCloudBooking(ctx,b);scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
         }
     }}
 
@@ -540,3 +547,4 @@ Thank you! Powered by PANGAS"""
         Text("Buy license: WhatsApp PANGAS with your salon name.",color=Color.DarkGray,modifier=Modifier.padding(top=16.dp))
     }
 }
+fun addCloudBooking(ctx:Context,b:BookingEntity,mins:Int){val code=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon_code","")?:"";if(code.isNotBlank())FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").add(hashMapOf<String,Any>("client" to b.client,"phone" to b.phone,"serviceName" to b.serviceName,"price" to b.price,"staffName" to b.staffName,"date" to b.date,"time" to b.time,"minutes" to mins,"imported" to true))}
