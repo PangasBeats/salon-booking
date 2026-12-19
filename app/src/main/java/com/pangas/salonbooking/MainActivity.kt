@@ -208,7 +208,7 @@ class BookingService:Service(){
   val pi=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
   val n=NotificationCompat.Builder(this,"salon_service").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("MY SALON").setContentText("Listening for bookings").setContentIntent(pi).setOngoing(true).build()
   try{startForeground(9001,n)}catch(e:Exception){}
-  if(!listening){listening=true;listen()}
+  run{val c=(getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon_code","")?:"").trim().uppercase();if(c!=currentCode)listening=false};if(!listening){listening=true;listen()}
   return START_STICKY
  }
  fun listen(){
@@ -216,7 +216,7 @@ class BookingService:Service(){
   val code=(prefs.getString("salon_code","")?:"").trim().uppercase()
   if(code.isBlank()){listening=false;return}
   val dao=SalonDb.get(this).dao()
-  FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").addSnapshotListener{snap,_->
+  reg?.remove();currentCode=code;reg=FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").addSnapshotListener{snap,_->
    snap?.documentChanges?.filter{it.type==com.google.firebase.firestore.DocumentChange.Type.REMOVED}?.forEach{ch->val d=ch.document;kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{val hit=dao.bookings().first().filter{it.client==(d.getString("client")?:"")&&it.date==(d.getString("date")?:"")&&it.time==(d.getString("time")?:"")};hit.forEach{dao.deleteBooking(it)};if(hit.isNotEmpty())showHeadsUp(this@BookingService,"❌ Booking cancelled",(d.getString("client")?:"")+" "+(d.getString("date")?:"")+" "+(d.getString("time")?:""))}}
    snap?.documents?.forEach{doc->
     if(doc.getBoolean("imported")!=true){
@@ -242,7 +242,7 @@ class BookingService:Service(){
    }
   }
  }
- companion object{var listening=false}
+ companion object{var listening=false;var currentCode="";var reg:com.google.firebase.firestore.ListenerRegistration?=null}
 }
 
 class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.onCreate(s)
@@ -471,7 +471,7 @@ Thank you! Powered by PANGAS"""
                 prefs.edit().putString("salon",salon).putString("salon_code",salonCode).apply()
                 val data=hashMapOf<String,Any>("name" to salon,"services" to services.map{hashMapOf("name" to it.name,"price" to it.price,"minutes" to it.minutes)},"staff" to staff.map{it.name})
                 FirebaseFirestore.getInstance().collection("salons").document(salonCode).set(data)
-                    .addOnSuccessListener{msg="Published online. Code: "+salonCode+". Restart app to start receiving bookings."}
+                    .addOnSuccessListener{msg="Published online. Code: "+salonCode+". Listening for bookings.";try{if(android.os.Build.VERSION.SDK_INT>=26)ctx.startForegroundService(android.content.Intent(ctx,BookingService::class.java))else ctx.startService(android.content.Intent(ctx,BookingService::class.java))}catch(e:Exception){}}
                     .addOnFailureListener{msg="Publish failed: check internet"}
             }
         },Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Publish Salon Online",color=Color.Black,fontWeight=FontWeight.Bold)}
