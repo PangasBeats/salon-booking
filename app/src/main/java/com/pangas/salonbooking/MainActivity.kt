@@ -106,6 +106,7 @@ class ReminderWorker(ctx:Context,params:WorkerParameters):CoroutineWorker(ctx,pa
         return Result.success()
     }
 }
+fun waNumber(phone:String):String{var d=phone.filter{it.isDigit()};if(d.startsWith("27")&&d.length>=11)return d;if(d.startsWith("0"))d="27"+d.drop(1);return d}
 fun scheduleReminder(ctx:Context,b:BookingEntity){
     try{
         val fmt=SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.getDefault())
@@ -363,7 +364,7 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.horizontalScroll(rememberScrollState())){
             FilterChip(b.paid,{scope.launch{dao.updateBooking(b.copy(paid=!b.paid))}},label={Text(if(b.paid)"Paid ✓" else "Mark Paid")})
             FilterChip(b.done,{scope.launch{dao.updateBooking(b.copy(done=!b.done))}},label={Text(if(b.done)"Done ✓" else "Done")})
-            OutlinedButton(onClick={val msg="Hi ${b.client}, reminder: ${b.serviceName} on ${b.date} at ${b.time}. See you soon!";ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/27${b.phone.drop(1)}?text=${Uri.encode(msg)}")))}){Text("WhatsApp")}
+            OutlinedButton(onClick={val msg="Hi ${b.client}, reminder: ${b.serviceName} on ${b.date} at ${b.time}. See you soon!";ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/${waNumber(b.phone)}?text=${Uri.encode(msg)}")))}){Text("WhatsApp")}
             OutlinedButton(onClick={
                 val salon=ctx.getSharedPreferences("pangas",Context.MODE_PRIVATE).getString("salon","My Salon")
                 val receipt="""✂️ $salon
@@ -441,16 +442,29 @@ Thank you! Powered by PANGAS"""
     var name by remember{mutableStateOf("")};var comm by remember{mutableStateOf("40")}
     LazyColumn(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item{Text("Staff & Commission",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)}
-        items(staff,key={it.id}){s->val earned=bookings.filter{it.staffName==s.name&&it.paid}.sumOf{it.price}
-            Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=17.sp);Text("Commission: ${s.commission}%",color=Color.Gray);Text("Sales paid: R$earned • Due: R${earned*s.commission/100}",color=Gold)};IconButton(onClick={toDelete=s}){Icon(Icons.Default.Delete,null,tint=Color.Red)}}}}
+        items(staff,key={it.id}){s->val earned=bookings.filter{it.staffName==s.name&&it.paid}.sumOf{it.price};val commDue=bookings.filter{it.staffName==s.name&&it.paid}.sumOf{it.price*it.commission/100}
+            Card(colors=CardDefaults.cardColors(containerColor=CardDark)){Row(Modifier.padding(16.dp).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Column{Text(s.name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=17.sp);Text("Commission: ${s.commission}%",color=Color.Gray);Text("Sales paid: R$earned • Due: R$commDue",color=Gold)};IconButton(onClick={toDelete=s}){Icon(Icons.Default.Delete,null,tint=Color.Red)}}}}
         item{OutlinedTextField(name,{name=it},label={Text("Staff name")},modifier=Modifier.fillMaxWidth())}
         item{OutlinedTextField(comm,{comm=it},label={Text("Commission %")},modifier=Modifier.fillMaxWidth())}
         item{Button(onClick={if(name.isNotBlank()){onAdd(StaffEntity(name=name,commission=comm.toIntOrNull()?:40));name=""}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Add Staff",color=Color.Black)}}
     }
     toDelete?.let{s->AlertDialog(onDismissRequest={toDelete=null},title={Text("Delete staff?")},text={Text("Remove ${s.name}? Old bookings and commission history stay in reports.")},confirmButton={TextButton(onClick={onDelete(s);toDelete=null}){Text("Delete",color=Color.Red)}},dismissButton={TextButton(onClick={toDelete=null}){Text("Cancel")}})}
 }
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable fun Money(bookings:List<BookingEntity>,prefs:android.content.SharedPreferences,dao:SalonDao,scope:CoroutineScope,services:List<ServiceEntity>,staff:List<StaffEntity>){
-    val paid=bookings.filter{it.paid}.sumOf{it.price};val owing=bookings.filter{!it.paid}.sumOf{it.price}
+    var period by remember{mutableStateOf("Month")}
+    val fmtD=SimpleDateFormat("yyyy-MM-dd",Locale.getDefault())
+    val nowD=Date(); val calD=Calendar.getInstance()
+    val filtered=bookings.filter{b->
+        val d=try{fmtD.parse(b.date)}catch(e:Exception){null}?:return@filter false
+        when(period){
+            "Today"->b.date==fmtD.format(nowD)
+            "Week"->{calD.time=nowD;calD.add(Calendar.DAY_OF_YEAR,-6);!d.before(fmtD.parse(fmtD.format(calD.time)))&&!d.after(nowD)}
+            "Month"->b.date.startsWith(SimpleDateFormat("yyyy-MM",Locale.getDefault()).format(nowD))
+            else->true
+        }
+    }
+    val paid=filtered.filter{it.paid}.sumOf{it.price};val owing=filtered.filter{!it.paid}.sumOf{it.price}
     var salon by remember{mutableStateOf(prefs.getString("salon","My Salon")?:"My Salon")}
     var salonCode by remember{mutableStateOf(prefs.getString("salon_code","")?:"")}
     var license by remember{mutableStateOf(prefs.getString("license","")?:"")}
@@ -458,7 +472,8 @@ Thank you! Powered by PANGAS"""
     val ctx=LocalContext.current
     Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
         Text("Money Report",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)
-        Stat("Total Paid","R$paid",Modifier.fillMaxWidth());Stat("Unpaid / Owing","R$owing",Modifier.fillMaxWidth());Stat("Total Bookings","${bookings.size}",Modifier.fillMaxWidth())
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Today","Week","Month","All").forEach{FilterChip(period==it,{period=it},label={Text(it)})}}
+        Stat("Total Paid","R$paid",Modifier.fillMaxWidth());Stat("Unpaid / Owing","R$owing",Modifier.fillMaxWidth());Stat("Bookings ($period)","${filtered.size}",Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp));Text("Salon Settings",color=Gold,fontWeight=FontWeight.Bold)
         OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
         Button(onClick={prefs.edit().putString("salon",salon).apply()},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Salon Name",color=Color.Black)}
@@ -493,7 +508,7 @@ Thank you! Powered by PANGAS"""
             val report=buildString{
                 append("✂️ $salon - Daily Report $today\n------------------------\n")
                 append("Bookings: ${list.size}\nExpected: R${list.sumOf{it.price}}\nPaid: R${list.filter{it.paid}.sumOf{it.price}}\nUnpaid: R${list.filter{!it.paid}.sumOf{it.price}}\n\n")
-                append("STAFF:\n"); staff.forEach{st->val e=list.filter{it.staffName==st.name&&it.paid}.sumOf{it.price};append("${st.name}: Sales R$e • Commission R${e*st.commission/100}\n")}
+                append("STAFF:\n"); staff.forEach{st->val e=list.filter{it.staffName==st.name&&it.paid}.sumOf{it.price};val c=list.filter{it.staffName==st.name&&it.paid}.sumOf{it.price*it.commission/100};append("${st.name}: Sales R$e • Commission R$c\n")}
                 append("\nBOOKINGS:\n"); list.sortedBy{it.time}.forEach{append("${it.time} ${it.client} - ${it.serviceName} R${it.price} ${if(it.paid)"PAID" else "UNPAID"}\n")}
                 append("\nPowered by PANGAS")
             }
