@@ -112,6 +112,8 @@ class ReminderWorker(ctx:Context,params:WorkerParameters):CoroutineWorker(ctx,pa
     }
 }
 fun waNumber(phone:String):String{var d=phone.filter{it.isDigit()};if(d.startsWith("27")&&d.length>=11)return d;if(d.startsWith("0"))d="27"+d.drop(1);return d}
+fun reminderName(b:BookingEntity)="reminder_"+b.client.lowercase().filter{it.isLetterOrDigit()}+"_"+b.date+"_"+b.time.replace(":","")+"_"+b.serviceName.lowercase().filter{it.isLetterOrDigit()}
+fun cancelReminder(ctx:Context,b:BookingEntity){try{WorkManager.getInstance(ctx).cancelUniqueWork(reminderName(b))}catch(e:Exception){}}
 fun scheduleReminder(ctx:Context,b:BookingEntity){
     try{
         val fmt=SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.getDefault())
@@ -122,7 +124,7 @@ fun scheduleReminder(ctx:Context,b:BookingEntity){
             .setInitialDelay(delayMin,TimeUnit.MINUTES)
             .setInputData(workDataOf("title" to "Booking in 30 min: ${b.client}","text" to "${b.serviceName} with ${b.staffName} at ${b.time} • R${b.price} • ${b.phone}"))
             .build()
-        WorkManager.getInstance(ctx).enqueue(req)
+        WorkManager.getInstance(ctx).enqueueUniqueWork(reminderName(b),ExistingWorkPolicy.REPLACE,req)
     }catch(e:Exception){}
 }
 
@@ -223,7 +225,7 @@ class BookingService:Service(){
   if(code.isBlank()){listening=false;return}
   val dao=SalonDb.get(this).dao()
   reg?.remove();currentCode=code;reg=FirebaseFirestore.getInstance().collection("salons").document(code).collection("bookings").addSnapshotListener{snap,_->
-   snap?.documentChanges?.filter{it.type==com.google.firebase.firestore.DocumentChange.Type.REMOVED}?.forEach{ch->val d=ch.document;kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{val hit=dao.bookings().first().filter{it.client==(d.getString("client")?:"")&&it.date==(d.getString("date")?:"")&&it.time==(d.getString("time")?:"")};hit.forEach{dao.deleteBooking(it)};if(hit.isNotEmpty())showHeadsUp(this@BookingService,"❌ Booking cancelled",(d.getString("client")?:"")+" "+(d.getString("date")?:"")+" "+(d.getString("time")?:""))}}
+   snap?.documentChanges?.filter{it.type==com.google.firebase.firestore.DocumentChange.Type.REMOVED}?.forEach{ch->val d=ch.document;kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{val hit=dao.bookings().first().filter{it.client==(d.getString("client")?:"")&&it.date==(d.getString("date")?:"")&&it.time==(d.getString("time")?:"")};hit.forEach{cancelReminder(this@BookingService,it);dao.deleteBooking(it)};if(hit.isNotEmpty())showHeadsUp(this@BookingService,"❌ Booking cancelled",(d.getString("client")?:"")+" "+(d.getString("date")?:"")+" "+(d.getString("time")?:""))}}
    snap?.documents?.forEach{doc->
     if(doc.getBoolean("imported")!=true){
      val seen=prefs.getStringSet("imported_ids",emptySet())?:emptySet()
@@ -360,9 +362,11 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
 @Composable fun BookingCard(b:BookingEntity,dao:SalonDao,scope:CoroutineScope,onEdit:(BookingEntity)->Unit={}){
     val ctx=LocalContext.current
     var showPrinters by remember{mutableStateOf(false)}
+    var showHistory by remember{mutableStateOf(false)}
+    val allBookings by dao.bookings().collectAsStateWithLifecycle(emptyList())
     Card(colors=CardDefaults.cardColors(containerColor=CardDark),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(16.dp)){
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-            Column{Text(b.client,fontWeight=FontWeight.Bold,color=Color.White,fontSize=17.sp);Text("${b.serviceName} • ${b.staffName}\n${b.date}",color=Color.Gray)}
+            Column{Text(b.client+"  ›",fontWeight=FontWeight.Bold,color=Gold,fontSize=17.sp,modifier=Modifier.clickable{showHistory=true});Text("${b.serviceName} • ${b.staffName}\n${b.date}",color=Color.Gray)}
             Column(horizontalAlignment=Alignment.End){Text(b.time,color=Gold,fontWeight=FontWeight.Bold);Text("R${b.price}",color=Color.White)}
         }
         Spacer(Modifier.height(10.dp))
@@ -395,10 +399,23 @@ Thank you! Powered by PANGAS"""
                 else printBluetooth(ctx,mac,receiptText(ctx,b)){Toast.makeText(ctx,it,Toast.LENGTH_LONG).show()}
             }){Text("🖨 Print")}
             TextButton(onClick={onEdit(b)}){Text("✏️ Edit")}
-                    IconButton(onClick={deleteCloudBooking(ctx,b);scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
+                    IconButton(onClick={cancelReminder(ctx,b);deleteCloudBooking(ctx,b);scope.launch{dao.deleteBooking(b)}}){Icon(Icons.Default.Delete,null,tint=Color.Red)}
         }
     }}
 
+    if(showHistory){
+        val mine=allBookings.filter{val bp=it.phone.filter{c->c.isDigit()};val mp=b.phone.filter{c->c.isDigit()};if(mp.isNotBlank())bp.endsWith(mp.takeLast(9)) else it.client.equals(b.client,true)}.sortedWith(compareByDescending<BookingEntity>{it.date}.thenByDescending{it.time})
+        AlertDialog(onDismissRequest={showHistory=false},
+            confirmButton={TextButton(onClick={showHistory=false}){Text("Close")}},
+            title={Text(b.client)},
+            text={Column(Modifier.verticalScroll(rememberScrollState())){
+                Text("Phone: "+b.phone)
+                Text("Visits: "+mine.size+"  •  Total spent: R"+mine.filter{it.paid}.sumOf{it.price})
+                Text("Last service: "+(mine.firstOrNull()?.serviceName?:"-"))
+                Spacer(Modifier.height(10.dp))
+                mine.forEach{Text(it.date+" "+it.time+"  "+it.serviceName+"  R"+it.price+"  "+if(it.paid)"PAID" else "UNPAID")}
+            }})
+    }
     if(showPrinters){
         val printers=pairedPrinters(ctx)
         AlertDialog(onDismissRequest={showPrinters=false},
@@ -494,6 +511,7 @@ Thank you! Powered by PANGAS"""
     var license by remember{mutableStateOf(prefs.getString("license","")?:"")}
     var importText by remember{mutableStateOf("")}; var msg by remember{mutableStateOf("")}
     var expTitle by remember{mutableStateOf("")}; var expAmount by remember{mutableStateOf("")}
+    var curPin by remember{mutableStateOf("")}; var newPin by remember{mutableStateOf("")}
     val ctx=LocalContext.current
     Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
         Text("Money Report",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)
@@ -512,6 +530,14 @@ Thank you! Powered by PANGAS"""
         Spacer(Modifier.height(8.dp));Text("Salon Settings",color=Gold,fontWeight=FontWeight.Bold)
         OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
         Button(onClick={prefs.edit().putString("salon",salon).apply()},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Salon Name",color=Color.Black)}
+        Spacer(Modifier.height(8.dp));Text("Change PIN",color=Gold,fontWeight=FontWeight.Bold)
+        OutlinedTextField(curPin,{if(it.length<=4)curPin=it.filter{c->c.isDigit()}},label={Text("Current PIN")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(newPin,{if(it.length<=4)newPin=it.filter{c->c.isDigit()}},label={Text("New 4-digit PIN")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
+        OutlinedButton(onClick={
+            if(curPin!=(prefs.getString("pin","")?:""))msg="Current PIN is wrong"
+            else if(newPin.length<4)msg="New PIN must be 4 digits"
+            else{prefs.edit().putString("pin",newPin).apply();curPin="";newPin="";msg="PIN changed ✓"}
+        },Modifier.fillMaxWidth()){Text("Change PIN")}
         Spacer(Modifier.height(8.dp));Text("Online Bookings (Client App)",color=Gold,fontWeight=FontWeight.Bold)
         OutlinedTextField(salonCode,{salonCode=it.uppercase().filter{c->c.isLetterOrDigit()}},label={Text("Salon code e.g. FRESHCUTS1")},modifier=Modifier.fillMaxWidth())
         Text("Clients enter this code in Salon Booking app. Keep it unique.",color=Color.Gray,fontSize=12.sp)
@@ -552,8 +578,12 @@ Thank you! Powered by PANGAS"""
         OutlinedTextField(importText,{importText=it},label={Text("Paste backup text here to restore")},modifier=Modifier.fillMaxWidth().height(110.dp))
         OutlinedButton(onClick={scope.launch{try{
             val root=JSONObject(importText); val arr=root.optJSONArray("bookings")?:JSONArray()
-            for(i in 0 until arr.length()){val o=arr.getJSONObject(i);dao.insertBooking(BookingEntity(client=o.optString("client"),phone=o.optString("phone"),serviceName=o.optString("serviceName"),price=o.optInt("price"),staffName=o.optString("staffName"),commission=o.optInt("commission"),date=o.optString("date"),time=o.optString("time"),paid=o.optBoolean("paid"),done=o.optBoolean("done")))}
-            msg="Restored ${arr.length()} bookings ✓"
+            var added=0;var skipped=0
+            val existing=bookings.map{it.client.lowercase()+"|"+it.phone.filter{c->c.isDigit()}+"|"+it.serviceName.lowercase()+"|"+it.date+"|"+it.time}.toMutableSet()
+            for(i in 0 until arr.length()){val o=arr.getJSONObject(i)
+                val key=o.optString("client").lowercase()+"|"+o.optString("phone").filter{c->c.isDigit()}+"|"+o.optString("serviceName").lowercase()+"|"+o.optString("date")+"|"+o.optString("time")
+                if(key in existing){skipped++}else{existing.add(key);added++;dao.insertBooking(BookingEntity(client=o.optString("client"),phone=o.optString("phone"),serviceName=o.optString("serviceName"),price=o.optInt("price"),staffName=o.optString("staffName"),commission=o.optInt("commission"),date=o.optString("date"),time=o.optString("time"),paid=o.optBoolean("paid"),done=o.optBoolean("done"),paymentMethod=o.optString("paymentMethod","Cash"),commissionPaid=o.optBoolean("commissionPaid")))}}
+            msg="Restored $added bookings ✓ ($skipped duplicates skipped)"
         }catch(e:Exception){msg="Restore failed: wrong backup text"}}},Modifier.fillMaxWidth()){Text("Restore Backup")}
         if(msg.isNotEmpty())Text(msg,color=Gold)
         Text("Printer: "+(prefs.getString("printer_name",null)?:"Not set - tap Print on a booking to choose"),color=Color.Gray)
