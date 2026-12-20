@@ -47,6 +47,8 @@ import java.util.concurrent.TimeUnit
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.widget.Toast
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.flow.first
 
@@ -58,8 +60,9 @@ val Gold = Color(0xFFFFC107); val Dark = Color(0xFF0F0F14); val CardDark = Color
 @Entity(tableName="bookings") data class BookingEntity(
     @PrimaryKey(autoGenerate=true) val id:Int=0, val client:String, val phone:String,
     val serviceName:String, val price:Int, val staffName:String, val commission:Int,
-    val date:String, val time:String, val paid:Boolean=false, val done:Boolean=false
+    val date:String, val time:String, val paid:Boolean=false, val done:Boolean=false, val paymentMethod:String="Cash", val commissionPaid:Boolean=false
 )
+@Entity(tableName="expenses") data class ExpenseEntity(@PrimaryKey(autoGenerate=true) val id:Int=0, val title:String, val amount:Int, val date:String)
 @Dao interface SalonDao {
     @Query("SELECT * FROM services ORDER BY id") fun services(): Flow<List<ServiceEntity>>
     @Query("SELECT * FROM staff ORDER BY id") fun staff(): Flow<List<StaffEntity>>
@@ -67,11 +70,13 @@ val Gold = Color(0xFFFFC107); val Dark = Color(0xFF0F0F14); val CardDark = Color
     @Insert suspend fun insertService(s:ServiceEntity); @Insert suspend fun insertStaff(s:StaffEntity); @Insert suspend fun insertBooking(b:BookingEntity)
     @Update suspend fun updateBooking(b:BookingEntity); @Delete suspend fun deleteBooking(b:BookingEntity); @Delete suspend fun deleteService(s:ServiceEntity); @Delete suspend fun deleteStaff(s:StaffEntity)
     @Query("SELECT COUNT(*) FROM services") suspend fun serviceCount():Int
+    @Query("SELECT * FROM expenses ORDER BY date DESC,id DESC") fun expenses(): Flow<List<ExpenseEntity>>
+    @Insert suspend fun insertExpense(e:ExpenseEntity); @Delete suspend fun deleteExpense(e:ExpenseEntity)
 }
-@Database(entities=[ServiceEntity::class,StaffEntity::class,BookingEntity::class], version=1, exportSchema=false)
+@Database(entities=[ServiceEntity::class,StaffEntity::class,BookingEntity::class,ExpenseEntity::class], version=2, exportSchema=false)
 abstract class SalonDb : RoomDatabase(){ abstract fun dao():SalonDao
     companion object{ @Volatile var INSTANCE:SalonDb?=null
-        fun get(ctx:Context)=INSTANCE?:synchronized(this){ Room.databaseBuilder(ctx.applicationContext,SalonDb::class.java,"pangas_salon.db").build().also{INSTANCE=it} }
+        fun get(ctx:Context)=INSTANCE?:synchronized(this){ Room.databaseBuilder(ctx.applicationContext,SalonDb::class.java,"pangas_salon.db").addMigrations(object:Migration(1,2){override fun migrate(db:SupportSQLiteDatabase){db.execSQL("ALTER TABLE bookings ADD COLUMN paymentMethod TEXT NOT NULL DEFAULT 'Cash'");db.execSQL("ALTER TABLE bookings ADD COLUMN commissionPaid INTEGER NOT NULL DEFAULT 0");db.execSQL("CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, title TEXT NOT NULL, amount INTEGER NOT NULL, date TEXT NOT NULL)")}}).build().also{INSTANCE=it} }
     }
 }
 
@@ -363,6 +368,8 @@ class MainActivity:ComponentActivity(){ override fun onCreate(s:Bundle?){ super.
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.horizontalScroll(rememberScrollState())){
             FilterChip(b.paid,{scope.launch{dao.updateBooking(b.copy(paid=!b.paid))}},label={Text(if(b.paid)"Paid ✓" else "Mark Paid")})
+            if(b.paid){listOf("Cash","Card","EFT").forEach{m->FilterChip(b.paymentMethod==m,{scope.launch{dao.updateBooking(b.copy(paymentMethod=m))}},label={Text(m)})}
+            FilterChip(b.commissionPaid,{scope.launch{dao.updateBooking(b.copy(commissionPaid=!b.commissionPaid))}},label={Text(if(b.commissionPaid)"Commission Paid ✓" else "Commission Paid?")})}
             FilterChip(b.done,{scope.launch{dao.updateBooking(b.copy(done=!b.done))}},label={Text(if(b.done)"Done ✓" else "Done")})
             OutlinedButton(onClick={val msg="Hi ${b.client}, reminder: ${b.serviceName} on ${b.date} at ${b.time}. See you soon!";ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://wa.me/${waNumber(b.phone)}?text=${Uri.encode(msg)}")))}){Text("WhatsApp")}
             OutlinedButton(onClick={
@@ -465,15 +472,43 @@ Thank you! Powered by PANGAS"""
         }
     }
     val paid=filtered.filter{it.paid}.sumOf{it.price};val owing=filtered.filter{!it.paid}.sumOf{it.price}
+    val expenses by dao.expenses().collectAsStateWithLifecycle(emptyList())
+    val filteredExpenses=expenses.filter{e->
+        val d=try{fmtD.parse(e.date)}catch(ex:Exception){null}?:return@filter false
+        when(period){
+            "Today"->e.date==fmtD.format(nowD)
+            "Week"->{calD.time=nowD;calD.add(Calendar.DAY_OF_YEAR,-6);!d.before(fmtD.parse(fmtD.format(calD.time)))&&!d.after(nowD)}
+            "Month"->e.date.startsWith(SimpleDateFormat("yyyy-MM",Locale.getDefault()).format(nowD))
+            else->true
+        }
+    }
+    val cashTotal=filtered.filter{it.paid&&it.paymentMethod=="Cash"}.sumOf{it.price}
+    val cardTotal=filtered.filter{it.paid&&it.paymentMethod=="Card"}.sumOf{it.price}
+    val eftTotal=filtered.filter{it.paid&&it.paymentMethod=="EFT"}.sumOf{it.price}
+    val commissionDue=filtered.filter{it.paid}.sumOf{it.price*it.commission/100}
+    val commissionStillOwing=filtered.filter{it.paid&&!it.commissionPaid}.sumOf{it.price*it.commission/100}
+    val expensesTotal=filteredExpenses.sumOf{it.amount}
+    val profit=paid-expensesTotal-commissionDue
     var salon by remember{mutableStateOf(prefs.getString("salon","My Salon")?:"My Salon")}
     var salonCode by remember{mutableStateOf(prefs.getString("salon_code","")?:"")}
     var license by remember{mutableStateOf(prefs.getString("license","")?:"")}
     var importText by remember{mutableStateOf("")}; var msg by remember{mutableStateOf("")}
+    var expTitle by remember{mutableStateOf("")}; var expAmount by remember{mutableStateOf("")}
     val ctx=LocalContext.current
     Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
         Text("Money Report",fontWeight=FontWeight.Bold,fontSize=20.sp,color=Color.White)
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Today","Week","Month","All").forEach{FilterChip(period==it,{period=it},label={Text(it)})}}
-        Stat("Total Paid","R$paid",Modifier.fillMaxWidth());Stat("Unpaid / Owing","R$owing",Modifier.fillMaxWidth());Stat("Bookings ($period)","${filtered.size}",Modifier.fillMaxWidth())
+        Stat("Total Paid","R$paid",Modifier.fillMaxWidth());Stat("Unpaid / Owing","R$owing",Modifier.fillMaxWidth());
+        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){Stat("Cash","R$cashTotal",Modifier.weight(1f));Stat("Card","R$cardTotal",Modifier.weight(1f));Stat("EFT","R$eftTotal",Modifier.weight(1f))}
+        Stat("Commission Due","R$commissionDue (still owing R$commissionStillOwing)",Modifier.fillMaxWidth())
+        Stat("Expenses","R$expensesTotal",Modifier.fillMaxWidth());Stat("Profit (Paid - Expenses - Commission)","R$profit",Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp));Text("Add Expense",color=Gold,fontWeight=FontWeight.Bold)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Rent","Products","Electricity","Other").forEach{FilterChip(expTitle==it,{expTitle=it},label={Text(it)})}}
+        OutlinedTextField(expTitle,{expTitle=it},label={Text("Expense name")},modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(expAmount,{expAmount=it.filter{c->c.isDigit()}},label={Text("Amount R")},modifier=Modifier.fillMaxWidth())
+        Button(onClick={val amt=expAmount.toIntOrNull()?:0;if(expTitle.isBlank()||amt<=0){msg="Enter expense name and amount"}else{scope.launch{dao.insertExpense(ExpenseEntity(title=expTitle.trim(),amount=amt,date=fmtD.format(Date())))};expTitle="";expAmount="";msg="Expense saved"}},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Expense",color=Color.Black,fontWeight=FontWeight.Bold)}
+        filteredExpenses.forEach{e->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(e.date+"  "+e.title,color=Color.White);Row{Text("R"+e.amount,color=Gold);Spacer(Modifier.width(12.dp));Text("✕",color=Color.Red,modifier=Modifier.clickable{scope.launch{dao.deleteExpense(e)}})}}}
+        Stat("Bookings ($period)","${filtered.size}",Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp));Text("Salon Settings",color=Gold,fontWeight=FontWeight.Bold)
         OutlinedTextField(salon,{salon=it},label={Text("Salon name")},modifier=Modifier.fillMaxWidth())
         Button(onClick={prefs.edit().putString("salon",salon).apply()},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Gold)){Text("Save Salon Name",color=Color.Black)}
